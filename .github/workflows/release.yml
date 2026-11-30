@@ -1,11 +1,15 @@
 name: release
 
-# A release is a merge to main that changes the version in Cargo.toml. This workflow creates the tag; people do not
-# push tags. A manual run retries the release of main's version while that version has no tag yet.
+# A release is a merge to main that changes the core version in Cargo.toml or an adapter's version. Only packages whose
+# version is not yet released are built and published. This workflow creates the core tag; people do not push tags. A
+# manual run retries any unreleased core or adapter version on main.
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml]
+    paths:
+      - Cargo.toml
+      - adapters/*/pyproject.toml
+      - adapters/speech-swift/Cargo.toml
   workflow_dispatch:
 
 concurrency:
@@ -22,19 +26,94 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       release: ${{ steps.version.outputs.release }}
+      speech_swift: ${{ steps.version.outputs.speech_swift }}
+      python_adapters: ${{ steps.version.outputs.python_adapters }}
+      pypi: ${{ steps.version.outputs.pypi }}
     steps:
       - uses: actions/checkout@v4
-      - name: Find the version to release
+      - name: Find packages to release
         id: version
         run: |
-          version="v$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/$version" > /dev/null; then
-            echo "$version is already released."
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "release=true" >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tomllib
+          import urllib.error
+          import urllib.request
+
+          def pypi_exists(pkg: str, ver: str) -> bool:
+              url = f"https://pypi.org/pypi/{pkg}/{ver}/json"
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "notepipe release (https://github.com/3ae3ae/notepipe)"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      return resp.status == 200
+              except urllib.error.HTTPError as err:
+                  if err.code == 404:
+                      return False
+                  raise
+
+          core_ver = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
+          tag = f"v{core_ver}"
+          probe = subprocess.run(
+              ["git", "ls-remote", "--exit-code", "--tags", "origin", f"refs/tags/{tag}"],
+              stdout=subprocess.DEVNULL,
+          )
+          if probe.returncode not in (0, 2):
+              raise SystemExit(probe.returncode)
+          tag_exists = probe.returncode == 0
+          release_core = not tag_exists
+          print(f"core {tag}: {'already released' if tag_exists else 'will release'}")
+
+          pypi_targets = []
+          if release_core:
+              pypi_targets.append(
+                  {"name": "notepipe", "artifacts": "package-core-*", "environment": "pypi"}
+              )
+
+          ss_pkg = tomllib.loads(pathlib.Path("adapters/speech-swift/Cargo.toml").read_text())["package"]
+          ss_exists = pypi_exists(ss_pkg["name"], ss_pkg["version"])
+          release_ss = not ss_exists
+          print(
+              f"{ss_pkg['name']} {ss_pkg['version']}: "
+              f"{'already on PyPI' if ss_exists else 'will release'}"
+          )
+          if release_ss:
+              pypi_targets.append(
+                  {
+                      "name": ss_pkg["name"],
+                      "artifacts": "package-speech-swift-*",
+                      "environment": f"pypi-{ss_pkg['name']}",
+                  }
+              )
+
+          python_adapters = []
+          for adapter in ("llama", "meta", "openvino", "sensevoice", "xai", "ytdlp"):
+              proj = tomllib.loads(pathlib.Path(f"adapters/{adapter}/pyproject.toml").read_text())["project"]
+              pkg, ver = proj["name"], proj["version"]
+              exists = pypi_exists(pkg, ver)
+              print(f"{pkg} {ver}: {'already on PyPI' if exists else 'will release'}")
+              if not exists:
+                  python_adapters.append(adapter)
+                  pypi_targets.append(
+                      {
+                          "name": pkg,
+                          "artifacts": f"package-{adapter}",
+                          "environment": f"pypi-{pkg}",
+                      }
+                  )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={tag}\n")
+              out.write(f"release={'true' if release_core else 'false'}\n")
+              out.write(f"speech_swift={'true' if release_ss else 'false'}\n")
+              out.write(f"python_adapters={json.dumps(python_adapters)}\n")
+              out.write(f"pypi={json.dumps(pypi_targets)}\n")
+          PY
 
   build:
     needs: validate
@@ -138,7 +217,7 @@ jobs:
 
   speech-swift-adapter:
     needs: validate
-    if: needs.validate.outputs.release == 'true'
+    if: needs.validate.outputs.speech_swift == 'true'
     runs-on: macos-26
     timeout-minutes: 90
     env:
@@ -218,13 +297,13 @@ jobs:
 
   python-adapters:
     needs: validate
-    if: needs.validate.outputs.release == 'true'
+    if: needs.validate.outputs.python_adapters != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        adapter: [llama, meta, openvino, sensevoice, xai, ytdlp]
+        adapter: ${{ fromJSON(needs.validate.outputs.python_adapters) }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -241,6 +320,13 @@ jobs:
 
   release:
     needs: [validate, build, sdist, speech-swift-adapter, python-adapters]
+    if: >-
+      !cancelled() &&
+      needs.validate.outputs.release == 'true' &&
+      needs.build.result == 'success' &&
+      needs.sdist.result == 'success' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -276,39 +362,41 @@ jobs:
           make_latest: ${{ !contains(env.VERSION, '-') }}
 
   pypi:
-    needs: release
+    name: ${{ matrix.package.name && format('pypi ({0})', matrix.package.name) || 'pypi' }}
+    needs: [validate, build, sdist, release, speech-swift-adapter, python-adapters]
+    if: >-
+      !cancelled() &&
+      needs.validate.outputs.pypi != '[]' &&
+      (needs.validate.outputs.release != 'true' || needs.release.result == 'success') &&
+      (needs.validate.outputs.speech_swift != 'true' || needs.speech-swift-adapter.result == 'success') &&
+      (needs.validate.outputs.python_adapters == '[]' || needs.python-adapters.result == 'success') &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { artifacts: package-core-*, environment: pypi }
-          - { artifacts: package-speech-swift-*, environment: pypi-notepipe-asr-speech-swift }
-          - { artifacts: package-llama, environment: pypi-notepipe-asr-llama }
-          - { artifacts: package-meta, environment: pypi-notepipe-asr-meta }
-          - { artifacts: package-openvino, environment: pypi-notepipe-asr-openvino }
-          - { artifacts: package-sensevoice, environment: pypi-notepipe-asr-sensevoice }
-          - { artifacts: package-xai, environment: pypi-notepipe-asr-xai }
-          - { artifacts: package-ytdlp, environment: pypi-notepipe-source-ytdlp }
+        package: ${{ fromJSON(needs.validate.outputs.pypi) }}
     # PyPI allows one pending trusted publisher per environment, so each project publishes from its own.
-    environment: ${{ matrix.environment }}
+    environment: ${{ matrix.package.environment }}
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: ${{ matrix.artifacts }}
+          pattern: ${{ matrix.package.artifacts }}
           path: dist
           merge-multiple: true
       - name: Publish Python packages
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          # Adapters are versioned independently; versions already on PyPI are left as they are.
+          # Re-runs after a partial publish skip versions already on PyPI.
           skip-existing: true
 
   crates-io:
     needs: [validate, release]
+    if: needs.validate.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: crates-io
