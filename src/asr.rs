@@ -244,7 +244,7 @@ fn post_cloud(
                 );
                 let has_text = match t.mode {
                     crate::settings::AsrMode::Transcriptions => value["text"].is_string(),
-                    crate::settings::AsrMode::Chat => chat_content_has_text(value),
+                    crate::settings::AsrMode::Chat => chat_content_valid(value),
                 };
                 anyhow::ensure!(has_text, "The speech service returned no text");
                 Ok(())
@@ -328,14 +328,30 @@ fn transcription_request(t: &ApiTarget, audio: &[u8]) -> Result<(String, Vec<u8>
     Ok((format!("multipart/form-data; boundary={boundary}"), body))
 }
 
-/// Whether a chat/completions message.content carries text: either a string, or an array of
-/// parts [{type:"text", text:...}] in which some part has a text field.
-fn chat_content_has_text(v: &serde_json::Value) -> bool {
-    let content = &v["choices"][0]["message"]["content"];
-    content.is_string()
-        || content
-            .as_array()
-            .is_some_and(|parts| parts.iter().any(|part| part["text"].is_string()))
+/// Whether a chat/completions speech answer is well-formed: either `message.content` carries text
+/// (a string or part array containing text), or the model stopped normally (`finish_reason: "stop"`)
+/// with an empty message (`content` omitted, `null`, or `[]`) and no refusal or tool call.
+fn chat_content_valid(v: &serde_json::Value) -> bool {
+    let choice = &v["choices"][0];
+    let Some(message) = choice["message"].as_object() else {
+        return false;
+    };
+    let content = message.get("content");
+    if content.is_some_and(|c| {
+        c.is_string()
+            || c.as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["text"].is_string()))
+    }) {
+        return true;
+    }
+    choice["finish_reason"].as_str() == Some("stop")
+        && content.is_none_or(|c| c.is_null() || c.as_array().is_some_and(Vec::is_empty))
+        && message
+            .get("refusal")
+            .is_none_or(|r| r.is_null() || r.as_str() == Some(""))
+        && message
+            .get("tool_calls")
+            .is_none_or(|tc| tc.is_null() || tc.as_array().is_some_and(Vec::is_empty))
 }
 
 /// Text of a chat/completions response: content is usually a string; some audio-capable endpoints
@@ -471,6 +487,34 @@ mod tests {
         let v = serde_json::json!({"choices":[]});
         assert_eq!(parse_chat_content(&v), "");
     }
+
+    #[test]
+    fn chat_content_validation() {
+        use serde_json::json;
+        for valid in [
+            json!({"choices":[{"message":{"content":"Hello"}}]}),
+            json!({"choices":[{"message":{"content":""}}]}),
+            json!({"choices":[{"message":{"content":[{"type":"text","text":"Hello"}]}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant"}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":null,"refusal":null,"tool_calls":null}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[],"refusal":"","tool_calls":[]}}]}),
+        ] {
+            assert!(chat_content_valid(&valid), "should accept: {valid}");
+        }
+        for invalid in [
+            json!({}),
+            json!({"choices":[]}),
+            json!({"choices":[{}]}),
+            json!({"choices":[{"message":{"role":"assistant"}}]}),
+            json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":null,"refusal":"Cannot comply"}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":null,"tool_calls":[{"id":"1"}]}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":123}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"audio"}]}}]}),
+        ] {
+            assert!(!chat_content_valid(&invalid), "should reject: {invalid}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -592,6 +636,83 @@ mod http_tests {
                 "Speech recognition failed at 00:00–00:01: the model stopped at its output limit"
             );
             assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(!root.path().join("responses").exists());
+        }
+    }
+
+    #[test]
+    fn empty_chat_stop_is_treated_as_silence_and_cached() {
+        use crate::test_support::MockAi;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+        let _dispatch = crate::runtime::lock_recover(&crate::dispatch::TEST_LOCK);
+        if crate::runtime::which("ffmpeg").is_none() {
+            return;
+        }
+        let wav = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/speech.wav"
+        ));
+        let seg = Seg {
+            start: 0.,
+            end: 2.4,
+            cut_start: 0.,
+            cut_end: 2.4,
+        };
+        for response in [
+            json!({"choices":[{"finish_reason":"stop","index":0,"message":{"role":"assistant"}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":null}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[]}}]}),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let _cache = crate::dispatch::install(root.path()).unwrap();
+            let mock = MockAi::respond_with(move |_, _| Some((200, response.clone())));
+            let target = ApiTarget {
+                identity: "test-provider",
+                client: &ureq::agent(),
+                url: &|| Ok(format!("{}/chat/completions", mock.url)),
+                model: "test-model",
+                key: "",
+                mode: AsrMode::Chat,
+                prompt: "Transcribe verbatim.",
+                request: &Default::default(),
+                language: "",
+                stage: "transcript",
+                check_control: &crate::runtime::check_cancelled,
+            };
+            let chunk = root.path().join("chunk.wav");
+            for _ in 0..2 {
+                assert_eq!(transcribe_api(&target, &chunk, seg, wav).unwrap(), None);
+            }
+            assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+        }
+
+        for rejected in [
+            json!({"choices":[{"message":{"role":"assistant"}}]}),
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":null,"refusal":"Blocked"}}]}),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let _cache = crate::dispatch::install(root.path()).unwrap();
+            let mock = MockAi::respond_with(move |_, _| Some((200, rejected.clone())));
+            let target = ApiTarget {
+                identity: "test-provider",
+                client: &ureq::agent(),
+                url: &|| Ok(format!("{}/chat/completions", mock.url)),
+                model: "test-model",
+                key: "",
+                mode: AsrMode::Chat,
+                prompt: "Transcribe verbatim.",
+                request: &Default::default(),
+                language: "",
+                stage: "transcript",
+                check_control: &crate::runtime::check_cancelled,
+            };
+            let error =
+                post_cloud(&target, b"audio", &crate::dispatch::Item::speech(0., 1.)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Speech recognition failed at 00:00–00:01: The speech service returned no text"
+            );
             assert!(!root.path().join("responses").exists());
         }
     }
