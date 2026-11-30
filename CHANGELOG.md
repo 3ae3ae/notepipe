@@ -6,6 +6,8 @@ All notable changes to notepipe are documented in this file. The format is based
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-11-30
+
 ### Fixed
 
 - Speech with `api = "chat"` treats a normal `stop` answer whose `message.content` is omitted, `null` or an empty array
