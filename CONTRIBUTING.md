@@ -73,15 +73,16 @@ See [docs/adapters.md](docs/adapters.md). Third-party adapters do not need to li
 
 ## Releases
 
-A release is a pull request that changes the version in `Cargo.toml` and `Cargo.lock` (and moves `Unreleased` in the
-changelog under that version). When it merges, `.github/workflows/release.yml` builds the CLI binaries and wheels and
-every adapter, creates the tag `vX.Y.Z` and a GitHub release with the files and their checksums, and publishes the
-packages to PyPI through trusted publishing. Only that workflow can create tags: it pushes them with the
-`RELEASE_DEPLOY_KEY` deploy key, the one exception to the tag rules. A version that already has a tag is not released
-again. When a release fails, re-run its failed jobs; running the workflow by hand on `main` releases its version if it
-has no tag yet. Versions of adapters that are already on PyPI are skipped, so bump an adapter's version when it changes;
-adapters are published with the next release of notepipe. Each PyPI project publishes from its own GitHub environment,
-`pypi` for notepipe and `pypi-<package>` for an adapter, and its trusted publisher on PyPI names that environment.
+A core release is a pull request that changes the version in `Cargo.toml` and `Cargo.lock` (and moves `Unreleased` in
+the changelog under that version); an adapter release changes that adapter's version (`adapters/<name>/pyproject.toml`,
+or `adapters/speech-swift/Cargo.toml` and `Cargo.lock`). When it merges, `.github/workflows/release.yml` builds and
+publishes only the packages whose version is not yet released: core when `vX.Y.Z` has no tag yet, and each adapter whose
+version is not on PyPI yet. A core release creates the tag `vX.Y.Z` and a GitHub release with the built files and their
+checksums, and publishes `notepipe` to PyPI and crates.io; adapters can be released on their own or alongside a core
+release. Only that workflow can create tags: it pushes them with the `RELEASE_DEPLOY_KEY` deploy key, the one exception
+to the tag rules. When a release fails, re-run its failed jobs; running the workflow by hand on `main` retries any
+unreleased core or adapter version. Each PyPI project publishes from its own GitHub environment, `pypi` for notepipe and
+`pypi-<package>` for an adapter, and its trusted publisher on PyPI names that environment.
 
 The same workflow publishes the crate to crates.io from the `crates-io` environment through trusted publishing, unless
 that version is already there.
