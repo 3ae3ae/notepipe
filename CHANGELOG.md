@@ -6,6 +6,12 @@ All notable changes to notepipe are documented in this file. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- Speech with `api = "chat"` treats a normal `stop` answer whose `message.content` is omitted, `null` or an empty array
+  (without a refusal or tool call) as silence, matching an empty string instead of failing with "The speech service
+  returned no text".
+
 ## [0.6.3] - 2026-11-14
 
 ### Changed
